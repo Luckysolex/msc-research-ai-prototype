@@ -25,6 +25,15 @@
 
 #include "malaria_model.h"
 
+// ========================================
+// PRESENTATION CONFIGURATION
+// ========================================
+
+#define DEMO_MODE 1
+
+// 1 = Clean presentation output
+// 0 = Full debugging output
+
 // XIAO ESP32-S3 Sense camera pins (ESP32 Arduino core 2.x camera API).
 #define PWDN_GPIO_NUM     -1
 #define RESET_GPIO_NUM    -1
@@ -96,6 +105,8 @@ static bool preprocessFrame(const camera_fb_t *fb) {
       static_cast<size_t>(source_width) * source_height * 2;
 
   if (fb->len < required_bytes) return false;
+  
+#if !DEMO_MODE
 
 Serial.println("\n--- CAMERA DIAGNOSTICS ---");
 
@@ -116,6 +127,8 @@ uint16_t pixel_little_endian =
 Serial.printf("Big-endian RGB565: 0x%04X\n", pixel_big_endian);
 Serial.printf("Little-endian RGB565: 0x%04X\n", pixel_little_endian);
 
+#endif
+
   const float input_scale = input->params.scale;
   const int zero_point = input->params.zero_point;
 
@@ -133,14 +146,14 @@ Serial.printf("Little-endian RGB565: 0x%04X\n", pixel_little_endian);
       const size_t byte_index =
           (static_cast<size_t>(sy) * source_width + sx) * 2;
 
-      // Interpret RGB565 bytes as big-endian.
+      // Interpret RGB565 bytes as little-endian, based on camera frame verification.
       // Verify this byte order against the camera output if predictions
       // remain poor.
-      const uint8_t high_byte = fb->buf[byte_index];
-      const uint8_t low_byte = fb->buf[byte_index + 1];
+      const uint8_t byte0 = fb->buf[byte_index];
+      const uint8_t byte1 = fb->buf[byte_index + 1];
 
       const uint16_t pixel =
-          (static_cast<uint16_t>(high_byte) << 8) | low_byte;
+          (static_cast<uint16_t>(byte1) << 8) | byte0;
 
       const uint8_t r5 = (pixel >> 11) & 0x1F;
       const uint8_t g6 = (pixel >> 5) & 0x3F;
@@ -158,6 +171,33 @@ Serial.printf("Little-endian RGB565: 0x%04X\n", pixel_little_endian);
           quantizePixel(blue, input_scale, zero_point);
     }
   }
+
+    // Inspect the final INT8 input tensor
+  #if !DEMO_MODE
+  int min_value = 127;
+  int max_value = -128;
+  int lower_clipped = 0;
+  int upper_clipped = 0;
+
+  const int tensor_size = MODEL_WIDTH * MODEL_HEIGHT * 3;
+
+  for (int i = 0; i < tensor_size; ++i) {
+    const int value = input->data.int8[i];
+
+    if (value < min_value) min_value = value;
+    if (value > max_value) max_value = value;
+
+    if (value == -128) lower_clipped++;
+    if (value == 127) upper_clipped++;
+  }
+
+  Serial.println("--- INPUT TENSOR DIAGNOSTICS ---");
+  Serial.printf("Minimum INT8 value: %d\n", min_value);
+  Serial.printf("Maximum INT8 value: %d\n", max_value);
+  Serial.printf("Values at -128: %d\n", lower_clipped);
+  Serial.printf("Values at 127: %d\n", upper_clipped);
+  Serial.printf("Total tensor values: %d\n", tensor_size);
+  #endif
 
   return true;
 }
@@ -199,48 +239,55 @@ static bool initializeCamera() {
   sensor_t *sensor = esp_camera_sensor_get();
   if (sensor) {
     sensor->set_framesize(sensor, FRAMESIZE_QQVGA);
+    sensor->set_ae_level(sensor, -1);
   }
   return true;
 }
 
-
-static void testCameraJPEG() {
-  sensor_t *sensor = esp_camera_sensor_get();
-
-  if (!sensor) {
-    Serial.println("ERROR: Camera sensor unavailable.");
-    return;
-  }
-
-  Serial.println("\n--- JPEG CAMERA TEST ---");
-
-  // Temporarily switch the sensor to JPEG.
-  sensor->set_pixformat(sensor, PIXFORMAT_JPEG);
-  delay(300);
+static void testCameraRGB565() {
+  Serial.println("\n--- RGB565 CAMERA TEST ---");
 
   camera_fb_t *fb = esp_camera_fb_get();
 
   if (!fb) {
-    Serial.println("ERROR: JPEG capture failed.");
-  } else {
-    Serial.printf("JPEG frame size: %u bytes\n",
-                  (unsigned int)fb->len);
-
-    Serial.printf("JPEG dimensions: %d x %d\n",
-                  fb->width, fb->height);
-
-    Serial.printf("JPEG format: %d\n", fb->format);
-
-    esp_camera_fb_return(fb);
+    Serial.println("ERROR: Camera capture failed.");
+    return;
   }
 
-  // Restore the original RGB565 format.
-  sensor->set_pixformat(sensor, PIXFORMAT_RGB565);
-  delay(300);
+  Serial.printf("Frame format: %d\n", fb->format);
+  Serial.printf("Frame dimensions: %d x %d\n",
+                fb->width, fb->height);
+  Serial.printf("Frame size: %u bytes\n",
+                (unsigned int)fb->len);
 
-  Serial.println("Camera restored to RGB565.");
+  const size_t expected_size =
+      static_cast<size_t>(fb->width) * fb->height * 2;
+
+  if (fb->format != PIXFORMAT_RGB565 ||
+      fb->len != expected_size) {
+
+    Serial.println("ERROR: Unexpected RGB565 frame.");
+    esp_camera_fb_return(fb);
+    return;
+  }
+
+  Serial.println("RGB565_HEX_START");
+
+for (size_t i = 0; i < fb->len; i++) {
+    Serial.printf("%02X", fb->buf[i]);
+
+    if ((i + 1) % 32 == 0) {
+        Serial.println();
+    }
 }
 
+Serial.println();
+Serial.println("RGB565_HEX_END");
+
+  esp_camera_fb_return(fb);
+
+  Serial.println("RGB565 capture completed.");
+}
 
 static bool initializeModel() {
   if (!psramFound()) {
@@ -334,6 +381,8 @@ if (interpreter->Invoke() != kTfLiteOk) {
 
 const uint32_t elapsed_us = micros() - start_us;
 
+#if !DEMO_MODE
+
 Serial.printf(
     "Raw output INT8: %d\n",
     static_cast<int>(output->data.int8[0])
@@ -346,33 +395,79 @@ Serial.printf(
 );
 
 Serial.printf(
-  "Inference time: %lu us (%.3f ms)\n",
-      static_cast<unsigned long>(elapsed_us),
-      elapsed_us / 1000.0f
+    "Inference time: %lu us (%.3f ms)\n",
+    static_cast<unsigned long>(elapsed_us),
+    elapsed_us / 1000.0f
 );
 
-  const float score =
-      (static_cast<int>(output->data.int8[0]) - output->params.zero_point) *
-      output->params.scale;
+#endif
 
-  // Verified training convention: class 0 = Parasitized, class 1 = Uninfected.
-  const char *label = (score >= 0.5f) ? "Uninfected" : "Parasitized";
+// Convert model output to a probability score.
+const float score =
+    (static_cast<int>(output->data.int8[0]) - output->params.zero_point) *
+    output->params.scale;
 
-  Serial.println("--------------------------------");
-  Serial.printf("Prediction: %s\n", label);
-  Serial.printf("Class-1 (Uninfected) score: %.4f\n", score);
-  Serial.printf("Inference time: %lu us (%.3f ms)\n",
+// Class 0 = Parasitized, Class 1 = Uninfected.
+const char *label = (score >= 0.5f) ? "Uninfected" : "Parasitized";
+
+// Confidence of the predicted class.
+const float confidence = (score >= 0.5f) ? score : (1.0f - score);
+
+#if DEMO_MODE
+
+Serial.println();
+Serial.println("========================================");
+Serial.println("       ON-DEVICE MALARIA CLASSIFIER");
+Serial.println("========================================");
+Serial.println();
+Serial.println("Camera Status:       READY");
+Serial.println("AI Model Status:     LOADED");
+Serial.println("Inference Mode:      OFFLINE");
+Serial.println();
+Serial.printf("Classification:      %s\n", label);
+Serial.printf("Confidence:          %.2f%%\n", confidence * 100.0f);
+Serial.printf("Inference Time:      %.2f ms\n", elapsed_us / 1000.0f);
+Serial.println();
+Serial.println("----------------------------------------");
+Serial.println("Research prototype only.");
+Serial.println("Not for clinical diagnosis.");
+Serial.println("========================================");
+Serial.println();
+
+#else
+
+Serial.println("--------------------------------");
+Serial.printf("Prediction: %s\n", label);
+Serial.printf("Class-1 (Uninfected) score: %.4f\n", score);
+Serial.printf("Prediction confidence: %.4f\n", confidence);
+Serial.printf("Inference time: %lu us (%.3f ms)\n",
               static_cast<unsigned long>(elapsed_us),
               elapsed_us / 1000.0f);
-  Serial.println("Research prototype only; not for clinical diagnosis.");
-}
+Serial.println("Research prototype only; not for clinical diagnosis.");
 
+#endif
+}
 
 void setup() {
   Serial.begin(115200);
   while (!Serial) delay(10);
 
+#if DEMO_MODE
+
+  Serial.println();
+  Serial.println("========================================");
+  Serial.println("       ON-DEVICE MALARIA CLASSIFIER");
+  Serial.println("========================================");
+  Serial.println();
+  Serial.println("Embedded AI | TinyML | Edge Inference");
+  Serial.println();
+  Serial.println("Initializing AI model...");
+
+#else
+
   Serial.println("\n--- XIAO ESP32-S3 Malaria Classifier ---");
+
+#endif
 
   if (!initializeModel()) {
     Serial.println("CRITICAL ERROR: Model Initialization Failed!");
@@ -380,6 +475,13 @@ void setup() {
       delay(1000);
     }
   }
+
+#if DEMO_MODE
+
+  Serial.println("AI model loaded successfully.");
+  Serial.println("Initializing camera...");
+
+#else
 
   Serial.printf(
       "Input tensor dims: %d x %d x %d x %d\n",
@@ -389,6 +491,8 @@ void setup() {
       input->dims->data[3]
   );
 
+#endif
+
   if (!initializeCamera()) {
     Serial.println("CRITICAL ERROR: Camera Initialization Failed!");
     while (true) {
@@ -397,12 +501,32 @@ void setup() {
   }
 
   cameraReady = true;
+
+#if DEMO_MODE
+
+  Serial.println("Camera initialized successfully.");
+  Serial.println();
+  Serial.println("System ready.");
+  Serial.println("Running local inference...");
+  Serial.println("========================================");
+  Serial.println();
+
+#else
+
   Serial.println("Camera initialized successfully!");
   Serial.println("Starting camera inference...");
+
+#endif
+
+#if !DEMO_MODE
+  testCameraRGB565();
+#endif
 }
+
 void loop() {
   if (cameraReady) {
     runInference();
   }
+
   delay(1000);
 }
